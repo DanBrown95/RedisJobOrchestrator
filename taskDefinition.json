@@ -1,0 +1,38 @@
+{
+    "family": "redis-job-orchestrator-$ENV",
+    "taskRoleArn": "arn:aws:iam::$ACCOUNT_ID:role/redis-job-orchestrator-task-role",
+    "containerDefinitions": [
+        {
+            "image": "$ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com/redis-job-orchestrator:$CIRCLE_SHA1",
+            "name": "redis-job-orchestrator",
+            "essential": true,
+            "logConfiguration": {
+                "logDriver": "awslogs",
+                "options": {
+                    "awslogs-group": "/ecs/redis-job-orchestrator/$ENV",
+                    "awslogs-region": "us-east-1",
+                    "awslogs-stream-prefix": "$CIRCLE_BUILD_NUM"
+                }
+            },
+            "portMappings": [
+                {
+                    "containerPort": 8000,
+                    "hostPort": 0,
+                    "protocol": "tcp"
+                }
+            ],
+            "environment": [
+                {
+                    "name": "ENV",
+                    "value": "$ENV"
+                },
+                {
+                    "name": "AWS_REGION",
+                    "value": "us-east-1"
+                }
+            ]
+        }
+    ],
+    "cpu": "$CPU",
+    "memory": "$RAM"
+}

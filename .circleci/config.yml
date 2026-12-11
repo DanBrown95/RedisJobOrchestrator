@@ -1,0 +1,170 @@
+version: 2.1
+orbs:
+  aws-ecr: circleci/aws-ecr@7.3.0
+  aws-cli: circleci/aws-cli@2.1.0
+executors:
+  go:
+    docker:
+      - image: cimg/go:1.24
+    environment:
+      # GOPRIVATE: github.com/<git-org>/* # uncomment this line if you are using private repos
+  python:
+    docker:
+      - image: cimg/python:3.10.2
+  aws-ecr:
+    machine:
+      image: ubuntu-2204:2024.01.1
+      docker_layer_caching: false
+
+jobs:
+  checkout_src:
+    working_directory: ~/go/src
+    docker:
+      - image: alpine/git
+    steps:
+      - checkout
+      - persist_to_workspace:
+          root: .
+          paths: .
+
+  build:
+    working_directory: ~/go/src
+    executor: go
+    steps:
+      - attach_workspace:
+          at: .
+
+      - run:
+          name: Avoid hosts unknown for github
+          command: mkdir ~/.ssh/ && echo -e "Host github.com\n\tStrictHostKeyChecking no\n" > ~/.ssh/config
+
+      - run: git config --global url."git@github.com:".insteadOf "https://github.com/"
+
+      - run:
+          name: build service
+          command: |
+            GOOS=linux CGO_ENABLED=0 go build -a -installsuffix cgo
+
+      - persist_to_workspace:
+          root: .
+          paths: .
+  test:
+    working_directory: ~/go/src
+    executor: go
+    steps:
+      - attach_workspace:
+          at: .
+
+      - run:
+          name: Avoid hosts unknown for github
+          command: mkdir ~/.ssh/ && echo -e "Host github.com\n\tStrictHostKeyChecking no\n" > ~/.ssh/config
+
+      - run: git config --global url."git@github.com:".insteadOf "https://github.com/"
+
+      - run:
+          name: Run Go tests
+          command: |
+            go test -v ./...
+
+  deploy: &deploy_ecs # working_directory: ~/go/src
+    executor: python
+    steps:
+      - aws-cli/install
+      - aws-cli/setup:
+          aws-region: AWS_REGION
+      - attach_workspace:
+          at: .
+
+      - run:
+          name: Generate task definition template
+          command: |
+            sudo apt-get update --allow-releaseinfo-change
+            sudo apt-get install gettext-base
+            envsubst < taskDefinition.json > def.json
+      - run:
+          name: Update task definition
+          command: |
+            TASK_DEF_ARN=$(aws ecs register-task-definition --cli-input-json file://def.json --output text --query 'taskDefinition.taskDefinitionArn')
+            echo "Registered task definition: ${TASK_DEF_ARN}"
+            echo "export TASK_DEF_ARN='${TASK_DEF_ARN}'" >> $BASH_ENV
+      - run:
+          name: Update Service
+          command: |
+            aws ecs update-service --cluster "${ECS_CLUSTER}" --service "redis-job-orchestrator-${ENV}" --task-definition "${TASK_DEF_ARN}"
+            echo "Updated service to definition: ${TASK_DEF_ARN}"
+
+  deploy_dev:
+    <<: *deploy_ecs
+    environment:
+      ENV: dev
+      ECS_CLUSTER: RedisJobOrchestrator
+      CPU: 256
+      RAM: 512
+
+  deploy_qa:
+    <<: *deploy_ecs
+    environment:
+      ENV: qa
+      ECS_CLUSTER: RedisJobOrchestrator
+      CPU: 256
+      RAM: 512
+
+  deploy_prod:
+    <<: *deploy_ecs
+    environment:
+      ENV: prod
+      ECS_CLUSTER: RedisJobOrchestrator
+      CPU: 256
+      RAM: 512
+
+workflows:
+  build-workflow:
+    jobs:
+      - checkout_src
+      - build:
+          requires:
+            - checkout_src
+      - test:
+          requires:
+            - build
+      - aws-ecr/build-and-push-image:
+          executor: aws-ecr
+          requires:
+            - test
+          repo: redis-job-orchestrator
+          tag: $CIRCLE_SHA1
+          attach-workspace: true
+          checkout: false
+          dockerfile: Dockerfile
+          path: .
+      - dev_deployment_approval:
+          type: approval
+          requires:
+            - aws-ecr/build-and-push-image
+      - deploy_dev:
+          requires:
+            - dev_deployment_approval
+      - qa_deployment_approval:
+          type: approval
+          requires:
+            - deploy_dev
+      - deploy_qa:
+          requires:
+            - qa_deployment_approval
+      - prod_deployment_approval:
+          type: approval
+          requires:
+            - deploy_qa
+          filters:
+            branches:
+              only:
+                - master
+                - /^hotfix.*/
+      - deploy_prod:
+          requires:
+            - prod_deployment_approval
+          filters:
+            branches:
+              only:
+                - master
+                - /^hotfix.*/
